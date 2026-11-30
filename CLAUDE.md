@@ -8,6 +8,7 @@ ruby_magnus_2/      Ruby gem wrapping the core via magnus (current)
 ruby_tracklib/      Legacy rutie-based gem (kept for reference; not built)
 rwtfinspect/        CLI for inspecting .rwtf files
 java_tracklib/      Java bindings
+c_tracklib/         C ABI (static lib + include/tracklib.h), read-only; used by pingo via cgo
 scripts/            Shell helpers (gem-build.sh, gem-smoke.sh)
 justfile            Task runner — `just --list` for the full menu
 ```

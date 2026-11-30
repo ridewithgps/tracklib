@@ -1,0 +1,20 @@
+[package]
+name = "c_tracklib"
+version = "2.1.0"
+edition = "2021"
+authors = ["Dan Larkin <dan@danlarkin.org>"]
+license = "Apache-2.0 OR MIT"
+description = "C ABI over tracklib's reader, for callers such as Go (cgo) that cannot use the Ruby or Java bindings"
+publish = false
+
+[lib]
+name = "tracklib_c"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tracklib = {path="../tracklib"}
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

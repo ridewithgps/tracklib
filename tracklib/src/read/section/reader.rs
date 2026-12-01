@@ -60,7 +60,13 @@ impl<'a> SectionReader<'a> {
         let decoders = schema_entries
             .iter()
             .map(|(presence_column_index, schema_entry)| {
-                let column_data = &column_data[schema_entry.offset()..schema_entry.offset() + schema_entry.size()];
+                let column_data = schema_entry
+                    .offset()
+                    .checked_add(schema_entry.size())
+                    .and_then(|end| column_data.get(schema_entry.offset()..end))
+                    .ok_or(TracklibError::ParseIncompleteError {
+                        needed: nom::Needed::Unknown,
+                    })?;
                 let presence_column_view =
                     presence_column
                         .view(*presence_column_index)

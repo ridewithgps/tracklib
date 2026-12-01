@@ -87,7 +87,8 @@ pub(crate) fn parse_schema(input: &[u8]) -> IResult<&[u8], Vec<SchemaEntry>, Tra
     for _ in 0..entry_count {
         let (rest, entry) = parse_schema_entry(offset)(input)?;
         input = rest;
-        offset += entry.size;
+        // Saturate on overflow: SectionReader::new rejects any column that does not fit in the section.
+        offset = offset.saturating_add(entry.size);
         entries.push(entry);
     }
     Ok((input, entries))

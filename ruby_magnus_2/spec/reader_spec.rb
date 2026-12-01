@@ -437,6 +437,13 @@ RSpec.describe Tracklib do
     expect { track_reader.section_encoding(2) }.to raise_error(IndexError, "Section 2 does not exist")
   end
 
+  it "raises an exception for a file truncated at any length" do
+    (0...data.bytesize).each do |len|
+      expect { Tracklib::TrackReader.new(data.byteslice(0, len)) }
+        .to raise_error(ArgumentError, /\Ainvalid tracklib file/), "truncated to #{len} of #{data.bytesize} bytes"
+    end
+  end
+
   it "can select a subset of fields" do
     track_reader = Tracklib::TrackReader.new(data)
     # field that doesn't exist

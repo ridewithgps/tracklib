@@ -2,7 +2,7 @@ use super::data_table::{parse_data_table, DataTableEntry};
 use super::header::{parse_header, Header};
 use super::metadata::parse_metadata;
 use super::section::Section;
-use crate::error::Result;
+use crate::error::{Result, TracklibError};
 use crate::types::MetadataEntry;
 
 #[cfg_attr(test, derive(Debug))]
@@ -16,8 +16,28 @@ pub struct TrackReader<'a> {
 impl<'a> TrackReader<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self> {
         let (_, header) = parse_header(data)?;
-        let (_, metadata_entries) = parse_metadata(&data[usize::from(header.metadata_offset())..])?;
-        let (data_start, data_table) = parse_data_table(&data[usize::from(header.data_offset())..])?;
+        let metadata_bytes =
+            data.get(usize::from(header.metadata_offset())..)
+                .ok_or(TracklibError::ParseIncompleteError {
+                    needed: nom::Needed::Unknown,
+                })?;
+        let (_, metadata_entries) = parse_metadata(metadata_bytes)?;
+        let data_table_bytes =
+            data.get(usize::from(header.data_offset())..)
+                .ok_or(TracklibError::ParseIncompleteError {
+                    needed: nom::Needed::Unknown,
+                })?;
+        let (data_start, data_table) = parse_data_table(data_table_bytes)?;
+
+        // section() and SectionIter slice data_start by offset and size without checking again.
+        let sections_in_range = data_table
+            .iter()
+            .all(|entry| matches!(entry.offset().checked_add(entry.size()), Some(end) if end <= data_start.len()));
+        if !sections_in_range {
+            return Err(TracklibError::ParseIncompleteError {
+                needed: nom::Needed::Unknown,
+            });
+        }
 
         Ok(Self {
             header,
@@ -81,10 +101,204 @@ impl<'a> Iterator for SectionIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consts::{CRC16, CRC32, RWTFMAGIC};
+    use crate::read::section::reader::SectionReader;
     use crate::read::section::SectionRead;
     use crate::schema::*;
     use crate::types::{FieldValue, SectionEncoding, TrackType};
+    use crate::write::section::writer::ColumnWriter;
+    use crate::write::section::{encrypted, standard, Section as WriteSection, SectionWrite};
+    use crate::write::track::write_track;
     use assert_matches::assert_matches;
+
+    // Opens the track, then every section, row and column, the way a consumer would.
+    fn read_everything(buf: &[u8], key_material: &[u8]) -> Result<()> {
+        fn drain(mut section_reader: SectionReader) -> Result<()> {
+            while let Some(columniter) = section_reader.open_column_iter() {
+                for column_result in columniter {
+                    column_result?;
+                }
+            }
+            Ok(())
+        }
+
+        let track = TrackReader::new(buf)?;
+        for section in track.sections() {
+            match section {
+                Section::Standard(section) => drain(section.reader()?)?,
+                Section::Encrypted(mut section) => drain(section.reader(key_material)?)?,
+            }
+        }
+        for i in 0..track.section_count() {
+            assert!(track.section(i).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_truncated_track_is_an_error_at_every_length() {
+        fn write_rows<S: SectionWrite>(section: &mut S) {
+            for i in 0..3 {
+                let mut rowbuilder = section.open_row_builder();
+                while let Some(cw) = rowbuilder.next_column_writer() {
+                    match cw {
+                        ColumnWriter::F64ColumnWriter(cwi) => assert!(cwi.write(Some(&(45.5 + f64::from(i)))).is_ok()),
+                        ColumnWriter::StringColumnWriter(cwi) => assert!(cwi.write(Some("hey")).is_ok()),
+                        ColumnWriter::U64ArrayColumnWriter(cwi) => assert!(cwi.write(Some(&[12, 10, 13])).is_ok()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+
+        let key_material = crate::util::random_key_material();
+        let schema = Schema::with_fields(vec![
+            FieldDefinition::new("f64", DataType::F64 { scale: 7 }),
+            FieldDefinition::new("string", DataType::String),
+            FieldDefinition::new("u64 array", DataType::U64Array),
+        ]);
+        let mut section1 = standard::Section::new(schema.clone());
+        write_rows(&mut section1);
+        let mut section2 = encrypted::Section::new(&key_material, schema).unwrap();
+        write_rows(&mut section2);
+        let mut buf = vec![];
+        assert!(write_track(
+            &mut buf,
+            &[],
+            &[&WriteSection::Standard(section1), &WriteSection::Encrypted(section2)]
+        )
+        .is_ok());
+
+        assert_matches!(read_everything(&buf, &key_material), Ok(()));
+        for len in 0..buf.len() {
+            assert!(
+                read_everything(&buf[..len], &key_material).is_err(),
+                "truncated to {len} of {} bytes",
+                buf.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_corrupt_sizes_are_an_error() {
+        let leb = |v: u64| {
+            let mut out = vec![];
+            leb128::write::unsigned(&mut out, v).unwrap();
+            out
+        };
+        let with_crc32 = |bytes: &[u8]| [bytes, &CRC32.checksum(bytes).to_le_bytes()].concat();
+
+        // A data table of standard sections with one row each, from (section size, [(column type tag, column size)]).
+        let data_table = |sections: &[(u64, &[(u8, u64)])]| {
+            let mut out = vec![u8::try_from(sections.len()).unwrap()];
+            for (size, columns) in sections {
+                out.push(0x00); // section encoding = standard
+                out.extend(leb(1)); // point count
+                out.extend(leb(*size));
+                out.extend([0x00, u8::try_from(columns.len()).unwrap()]); // schema version, field count
+                for (type_tag, column_size) in *columns {
+                    out.extend([*type_tag, 0x01, b'a']); // field type, name length, name
+                    out.extend(leb(*column_size));
+                }
+            }
+            out
+        };
+
+        let header = |metadata_offset: u16, data_offset: u16| {
+            let mut buf = RWTFMAGIC.to_vec();
+            buf.extend([0x01, 0x00, 0x00, 0x00]); // file version, reserve
+            buf.extend([0x00, 0x00, 0x00, 0x00]); // creator version, reserve
+            buf.extend(metadata_offset.to_le_bytes());
+            buf.extend(data_offset.to_le_bytes());
+            buf.extend([0x00, 0x00]); // reserve
+            buf.extend(CRC16.checksum(&buf).to_le_bytes());
+            buf.extend([0x00, 0x40, 0xBF]); // zero metadata entries, crc
+            buf
+        };
+
+        // A whole file around that data table, with valid header, metadata and data table CRCs.
+        let read = |sections: &[(u64, &[(u8, u64)])], data: &[u8]| {
+            let mut buf = header(0x18, 0x1B);
+            let data_table = data_table(sections);
+            buf.extend(&data_table);
+            buf.extend(CRC16.checksum(&data_table).to_le_bytes());
+            buf.extend(data);
+            read_everything(&buf, &[])
+        };
+
+        const I64: u8 = 0x00;
+        const BOOL_ARRAY: u8 = 0x21;
+        const U64_ARRAY: u8 = 0x22;
+        const BYTE_ARRAY: u8 = 0x23;
+        // One row: a presence column and a single I64 column, 5 bytes each with their CRCs.
+        let data = [with_crc32(&[0b00000001]), with_crc32(&[0x2A])].concat();
+        assert_matches!(read(&[(10, &[(I64, 5)])], &data), Ok(()));
+
+        // Section size runs past the end of the file.
+        assert_matches!(
+            read(&[(11, &[(I64, 5)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+        assert_matches!(
+            read(&[(u64::MAX, &[(I64, 5)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+
+        // The second section's offset is near usize::MAX, then one whose offset + size overflows.
+        assert_matches!(
+            read(&[(u64::MAX - 5, &[(I64, 5)]), (10, &[(I64, 5)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+        assert_matches!(
+            read(&[(10, &[(I64, 5)]), (u64::MAX, &[(I64, 5)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+
+        // Column size runs past the end of the section.
+        assert_matches!(
+            read(&[(10, &[(I64, 6)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+        assert_matches!(
+            read(&[(10, &[(I64, u64::MAX)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+
+        // The second column's offset is near usize::MAX, then one whose offset + size overflows.
+        assert_matches!(
+            read(&[(10, &[(I64, u64::MAX - 5), (I64, 10)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+        assert_matches!(
+            read(&[(10, &[(I64, 5), (I64, u64::MAX)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+
+        // Column too small to hold its own CRC.
+        assert_matches!(
+            read(&[(10, &[(I64, 3)])], &data),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+
+        // Header offsets past the end of the file.
+        assert_matches!(
+            TrackReader::new(&header(0xFFFF, 0x1B)),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+        assert_matches!(
+            TrackReader::new(&header(0x18, 0xFFFF)),
+            Err(TracklibError::ParseIncompleteError { .. })
+        );
+
+        // An array claiming 2^62 elements, with a valid column CRC, must not preallocate for them.
+        let data = [with_crc32(&[0b00000001]), with_crc32(&leb(1 << 62))].concat();
+        for array_type in [BOOL_ARRAY, U64_ARRAY, BYTE_ARRAY] {
+            assert_matches!(
+                read(&[(18, &[(array_type, 13)])], &data),
+                Err(TracklibError::ParseError { .. } | TracklibError::ParseIncompleteError { .. })
+            );
+        }
+    }
 
     #[test]
     fn test_read_a_track() {

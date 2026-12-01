@@ -27,7 +27,7 @@ impl<'a> TrackReader<'a> {
                 .ok_or(TracklibError::ParseIncompleteError {
                     needed: nom::Needed::Unknown,
                 })?;
-        let (data_start, data_table) = parse_data_table(data_table_bytes)?;
+        let (data_start, mut data_table) = parse_data_table(data_table_bytes)?;
 
         // section() and SectionIter slice data_start by offset and size without checking again.
         let sections_in_range = data_table
@@ -38,6 +38,10 @@ impl<'a> TrackReader<'a> {
                 needed: nom::Needed::Unknown,
             });
         }
+
+        // A section that claims rows but has no columns holds no values, and no bytes back the count,
+        // so a reader that built a row for each would be trusting a bare number. Skip such sections.
+        data_table.retain(|entry| entry.rows() == 0 || !entry.schema_entries().is_empty());
 
         Ok(Self {
             header,
@@ -177,6 +181,57 @@ mod tests {
                 buf.len()
             );
         }
+    }
+
+    #[test]
+    fn test_sections_without_columns_are_skipped() {
+        fn write_rows<S: SectionWrite>(section: &mut S, rows: i64) {
+            for i in 0..rows {
+                let mut rowbuilder = section.open_row_builder();
+                while let Some(cw) = rowbuilder.next_column_writer() {
+                    match cw {
+                        ColumnWriter::I64ColumnWriter(cwi) => assert!(cwi.write(Some(&i)).is_ok()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+
+        let key_material = crate::util::random_key_material();
+        let no_columns = Schema::with_fields(vec![]);
+        let one_column = Schema::with_fields(vec![FieldDefinition::new("a", DataType::I64)]);
+        let mut empty_standard = standard::Section::new(no_columns.clone());
+        write_rows(&mut empty_standard, 1000);
+        let mut real_standard = standard::Section::new(one_column.clone());
+        write_rows(&mut real_standard, 2);
+        let mut empty_encrypted = encrypted::Section::new(&key_material, no_columns).unwrap();
+        write_rows(&mut empty_encrypted, 1000);
+        let mut real_encrypted = encrypted::Section::new(&key_material, one_column).unwrap();
+        write_rows(&mut real_encrypted, 3);
+        let no_rows = standard::Section::new(Schema::with_fields(vec![]));
+        let mut buf = vec![];
+        assert!(write_track(
+            &mut buf,
+            &[],
+            &[
+                &WriteSection::Standard(empty_standard),
+                &WriteSection::Standard(real_standard),
+                &WriteSection::Encrypted(empty_encrypted),
+                &WriteSection::Encrypted(real_encrypted),
+                &WriteSection::Standard(no_rows),
+            ]
+        )
+        .is_ok());
+
+        // The sections after a skipped one still read from the right bytes, and a section that
+        // claims no rows is left alone.
+        let track = assert_matches!(TrackReader::new(&buf), Ok(track) => track);
+        assert_eq!(track.section_count(), 3);
+        assert_eq!(track.sections().count(), 3);
+        assert_matches!(track.section(0), Some(Section::Standard(section)) => assert_eq!(section.rows(), 2));
+        assert_matches!(track.section(1), Some(Section::Encrypted(section)) => assert_eq!(section.rows(), 3));
+        assert_matches!(track.section(2), Some(Section::Standard(section)) => assert_eq!(section.rows(), 0));
+        assert_matches!(read_everything(&buf, &key_material), Ok(()));
     }
 
     #[test]

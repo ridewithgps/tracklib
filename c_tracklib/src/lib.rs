@@ -265,6 +265,20 @@ mod tests {
     }
 
     #[test]
+    fn section_without_columns_has_no_points() {
+        let mut empty_points = standard::Section::new(Schema::with_fields(vec![]));
+        for _ in 0..1000 {
+            empty_points.open_row_builder();
+        }
+        let buf = write(&[
+            &WSection::Standard(empty_points),
+            &std_section(&[(Some(10.0), Some(20.0), None, Some(0.0))]),
+        ]);
+        let p = read_points(&buf).unwrap();
+        assert!(same(&p.x, &[10.0]));
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert!(read_points(b"not a track").is_err());
     }

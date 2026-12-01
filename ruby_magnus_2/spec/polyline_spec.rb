@@ -99,6 +99,17 @@ RSpec.describe Tracklib do
         .to eq([12.0, 40.0, 800.0, 41.0])
     end
 
+    it "encodes values too large for a polyline without crashing" do
+      data = [{ "x" => 40, "y" => 12, "e" => 5.0e16 },
+              { "x" => 41, "y" => 13, "e" => -5.0e16 }]
+      schema = Tracklib::Schema.new([["x", :f64, 6], ["y", :f64, 6], ["e", :f64, 1]])
+      buf = Tracklib.write_track([], [Tracklib::Section.standard(schema, data)])
+      reader = Tracklib::TrackReader.new(buf)
+
+      polyline = reader.section_polyline(0, Tracklib::PolylineOptions.new([["y", 5], ["x", 5], ["e", 2]]))
+      expect(decode_polyline(polyline, [5, 5, 2]).values_at(0, 1, 3, 4)).to eq([12.0, 40.0, 13.0, 41.0])
+    end
+
     it "can compute the 'd' field" do
       data = [{ "x" => -122.402, "y" => 72.1, "e" => 2 },
               { "x" => -122.500, "y" => 72.309, "e" => 2 }]

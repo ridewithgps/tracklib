@@ -1,6 +1,6 @@
 [package]
 name = "c_tracklib"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 authors = ["Dan Larkin <dan@danlarkin.org>"]
 license = "Apache-2.0 OR MIT"

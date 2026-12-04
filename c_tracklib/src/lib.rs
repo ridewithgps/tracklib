@@ -265,6 +265,20 @@ mod tests {
     }
 
     #[test]
+    fn section_without_columns_has_no_points() {
+        let mut empty_points = standard::Section::new(Schema::with_fields(vec![]));
+        for _ in 0..1000 {
+            empty_points.open_row_builder();
+        }
+        let buf = write(&[
+            &WSection::Standard(empty_points),
+            &std_section(&[(Some(10.0), Some(20.0), None, Some(0.0))]),
+        ]);
+        let p = read_points(&buf).unwrap();
+        assert!(same(&p.x, &[10.0]));
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert!(read_points(b"not a track").is_err());
     }
@@ -303,5 +317,41 @@ mod tests {
             .unwrap();
         assert!(msg.starts_with("invalid tracklib file"), "{msg}");
         assert!(out.x.is_null());
+    }
+
+    #[test]
+    fn c_abi_reports_every_truncation_as_an_error() {
+        let key = [7u8; 32];
+        let mut enc = encrypted::Section::new(&key, schema()).unwrap();
+        fill(&mut enc, &[(Some(1.0), Some(1.0), None, None)]);
+        let buf = write(&[
+            &std_section(&[(Some(10.0), Some(20.0), None, Some(0.0))]),
+            &WSection::Encrypted(enc),
+            &std_section(&[(Some(11.0), Some(21.0), None, Some(300.0))]),
+        ]);
+        let mut out = TracklibPoints::EMPTY;
+        let mut err = [0 as c_char; 64];
+        for len in 0..buf.len() {
+            err[0] = 0;
+            let rc = unsafe {
+                tracklib_read_points(buf.as_ptr(), len, &mut out, err.as_mut_ptr(), err.len())
+            };
+            // 2 is a reported error. 3 would be a panic that catch_unwind had to stop.
+            assert_eq!(rc, 2, "truncated to {len} of {} bytes", buf.len());
+            assert_ne!(err[0], 0);
+            assert!(out.x.is_null());
+        }
+        let rc = unsafe {
+            tracklib_read_points(
+                buf.as_ptr(),
+                buf.len(),
+                &mut out,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(out.len, 2);
+        unsafe { tracklib_points_free(&mut out) };
     }
 }

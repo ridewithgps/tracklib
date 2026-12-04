@@ -74,7 +74,8 @@ pub(crate) fn parse_data_table(input: &[u8]) -> IResult<&[u8], Vec<DataTableEntr
     for _ in 0..entry_count {
         let (rest, entry) = parse_data_table_entry(offset)(input)?;
         input = rest;
-        offset += entry.size;
+        // Saturate on overflow: TrackReader::new rejects any entry that does not fit in the data.
+        offset = offset.saturating_add(entry.size);
         entries.push(entry);
     }
     let (input, checksum) = CRC::<u16>::parser(input_start)(input)?;

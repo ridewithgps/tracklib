@@ -38,7 +38,11 @@ fn scale(n: f64, factor: f64) -> i64 {
 fn encode(current: f64, previous: f64, factor: f64) -> String {
     let current_scaled = scale(current, factor);
     let previous_scaled = scale(previous, factor);
-    let diff = current_scaled - previous_scaled;
+    // Keep the difference within 63 bits. Beyond that the shift below overflows into a negative
+    // value, and a negative value has no polyline character.
+    let diff = current_scaled
+        .saturating_sub(previous_scaled)
+        .clamp(-(1 << 62), (1 << 62) - 1);
     let mut v = diff << 1;
     if diff < 0 {
         v = !v;

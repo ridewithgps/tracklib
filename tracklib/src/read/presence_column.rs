@@ -73,7 +73,8 @@ pub(crate) fn parse_presence_column<'a>(
     rows: usize,
 ) -> impl Fn(&'a [u8]) -> IResult<&'a [u8], PresenceColumn<'a>, TracklibError> {
     let bytes_required = (fields + 7) / 8;
-    let size = bytes_required * rows;
+    // Saturate on overflow: no input is usize::MAX bytes long, so take() rejects it.
+    let size = bytes_required.saturating_mul(rows);
     move |input: &[u8]| {
         let input_start = input;
         let (input, data) = take(size)(input)?;
@@ -169,6 +170,14 @@ mod tests {
         assert_matches!(parse_presence_column(3, 4)(buf), Ok((&[], presence_column)) => {
             assert!(presence_column.view(10).is_none());
         });
+    }
+
+    #[test]
+    fn test_presence_column_size_overflow() {
+        // 9 fields take 2 bytes per row, so this row count wraps the size to 0 and an empty column would pass.
+        let rows = usize::MAX / 2 + 1;
+        let buf = crate::consts::CRC32.checksum(&[]).to_le_bytes();
+        assert_matches!(parse_presence_column(9, rows)(&buf), Err(_));
     }
 
     #[test]

@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "tracklib"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "crc",
  "leb128",

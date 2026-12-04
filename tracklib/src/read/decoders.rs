@@ -12,7 +12,11 @@ pub(crate) trait Decoder {
 
 fn validate_column(data: &[u8]) -> Result<&[u8]> {
     const CRC_BYTES: usize = 4;
-    let (column_data, crc_bytes) = data.split_at(data.len() - CRC_BYTES);
+    let (column_data, crc_bytes) = data
+        .split_last_chunk::<CRC_BYTES>()
+        .ok_or(TracklibError::ParseIncompleteError {
+            needed: nom::Needed::Unknown,
+        })?;
     let (_, checksum) = CRC::<u32>::parser(column_data)(crc_bytes)?;
 
     match checksum {
@@ -228,7 +232,8 @@ impl<'a> Decoder for BoolArrayDecoder<'a> {
         match self.presence_column_view.next() {
             Some(true) => {
                 let (mut data, array_len) = leb128_u64(self.data)?;
-                let mut array = Vec::with_capacity(usize::try_from(array_len).expect("usize != u64"));
+                // Every element takes at least one byte, so the data left bounds what the length can claim.
+                let mut array = Vec::with_capacity(usize::try_from(array_len).expect("usize != u64").min(data.len()));
                 for _ in 0..array_len {
                     let (rest, value) = bitstream::read_byte(data)?;
                     data = rest;
@@ -270,7 +275,8 @@ impl<'a> Decoder for U64ArrayDecoder<'a> {
         match self.presence_column_view.next() {
             Some(true) => {
                 let (mut data, array_len) = leb128_u64(self.data)?;
-                let mut array = Vec::with_capacity(usize::try_from(array_len).expect("usize != u64"));
+                // Every element takes at least one byte, so the data left bounds what the length can claim.
+                let mut array = Vec::with_capacity(usize::try_from(array_len).expect("usize != u64").min(data.len()));
                 let mut prev = 0;
                 for _ in 0..array_len {
                     let (rest, value) = bitstream::read_i64(data, &mut prev)?;
@@ -313,7 +319,8 @@ impl<'a> Decoder for ByteArrayDecoder<'a> {
         match self.presence_column_view.next() {
             Some(true) => {
                 let (mut data, array_len) = leb128_u64(self.data)?;
-                let mut array = Vec::with_capacity(usize::try_from(array_len).expect("usize != u64"));
+                // Every element takes at least one byte, so the data left bounds what the length can claim.
+                let mut array = Vec::with_capacity(usize::try_from(array_len).expect("usize != u64").min(data.len()));
                 for _ in 0..array_len {
                     let (rest, value) = bitstream::read_byte(data)?;
                     data = rest;
